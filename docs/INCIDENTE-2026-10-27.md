@@ -16,3 +16,11 @@ O Postgres não apaga na hora a versão antiga de uma linha. Com a faxina autom�
 - Banco: toda gravação guarda a versão anterior (`escala_ceo.escalas_versoes`, gatilho `guarda_versao`); `minha_escala_put` recusa substituir uma escala existente sem a versão esperada (vira "conflito" e o app pergunta qual vale).
 - App: antes de trocar a escala deste aparelho pela da nuvem, guarda a deste aparelho em "Cópias de segurança" e avisa; se não conseguiu ler a nuvem ao abrir, confere antes de gravar; nuvem fora do ar não derruba mais o login (`src/store/sync.ts`, `tests/perda-de-dados.test.ts`).
 - Nuvem acordada: `keepalive.yml` roda todo dia e grava no banco (`public.manter_ativo`). A solução definitiva é o plano Pro do Supabase, que não pausa.
+
+# Incidente de 11/12/2026: escala trocada por uma vazia (recuperada em minutos)
+
+O computador do Francisco tinha uma escala vazia marcada como "mudança não enviada". Ao entrar, o app viu a versão da nuvem, mostrou a barra "Usar a da nuvem / Manter a deste aparelho" sem dizer o que cada uma tinha, e ele escolheu a do aparelho: a nuvem aceitou porque a gravação dizia a versão certa. O histórico de versões (`escalas_versoes`, id 659) tinha a escala inteira e ela foi devolvida no mesmo dia.
+
+Mudou:
+- App: num conflito, a versão com menos conteúdo nunca é oferecida; vale a da nuvem e a do aparelho vira cópia. A pergunta só aparece quando o aparelho tem pelo menos tanto quanto a nuvem, e mostra o que cada versão tem.
+- Banco: `minha_escala_put` recusa ("reducao") qualquer gravação que tire mais da metade do conteúdo; só `minha_escala_put_reduzir` (voltar à escala inicial, importar backup) pode.

@@ -442,3 +442,69 @@ end;
 $$;
 revoke all on function public.backup_cifrado() from public;
 grant execute on function public.backup_cifrado() to anon;
+
+-- ---------------------------------------------------------------------------
+-- 11/12/2026: trava contra apagar a escala. Uma gravação comum não pode tirar mais
+-- da metade do conteúdo (pontuacao). Só minha_escala_put_reduzir pode, e o app só a
+-- usa em ações explícitas (voltar à escala inicial, importar backup).
+-- ---------------------------------------------------------------------------
+create or replace function escala_ceo.pontuacao(d jsonb) returns integer
+language sql immutable set search_path = escala_ceo, public as $$
+  select coalesce(jsonb_array_length(case when jsonb_typeof(d->'absences') = 'array' then d->'absences' end), 0)
+       + coalesce(jsonb_array_length(case when jsonb_typeof(d->'dentistAbsences') = 'array' then d->'dentistAbsences' end), 0)
+       + coalesce(jsonb_array_length(case when jsonb_typeof(d->'shiftChanges') = 'array' then d->'shiftChanges' end), 0)
+       + coalesce(jsonb_array_length(case when jsonb_typeof(d->'extraShifts') = 'array' then d->'extraShifts' end), 0)
+       + coalesce(jsonb_array_length(case when jsonb_typeof(d->'weekOverrides') = 'array' then d->'weekOverrides' end), 0)
+       + coalesce(jsonb_array_length(case when jsonb_typeof(d->'dayOverrides') = 'array' then d->'dayOverrides' end), 0)
+       + coalesce(jsonb_array_length(case when jsonb_typeof(d->'closedDates') = 'array' then d->'closedDates' end), 0)
+       + coalesce(jsonb_array_length(case when jsonb_typeof(d->'history') = 'array' then d->'history' end), 0)
+       + coalesce((select sum(jsonb_array_length(t->'holdersByPeriod')) from jsonb_array_elements(case when jsonb_typeof(d->'tasks') = 'array' then d->'tasks' else '[]'::jsonb end) t where jsonb_typeof(t->'holdersByPeriod') = 'array'), 0)::int;
+$$;
+
+create or replace function escala_ceo.grava_escala(p_data jsonb, p_expected timestamptz, p_reduzir boolean)
+returns timestamptz
+language plpgsql security definer set search_path = escala_ceo, public as $$
+declare
+  ts timestamptz;
+  atual timestamptz;
+  dados_atuais jsonb;
+  chave text;
+begin
+  if auth.uid() is null then
+    raise exception 'sem login';
+  end if;
+  if pg_column_size(p_data) > 8 * 1024 * 1024 then
+    raise exception 'escala grande demais';
+  end if;
+  chave := 'user:' || auth.uid()::text;
+  select e.updated_at, e.data into atual, dados_atuais from escala_ceo.escalas e where e.codigo = chave for update;
+  if atual is not null and (p_expected is null or atual <> p_expected) then
+    raise exception 'conflito: a nuvem tem uma versao mais nova';
+  end if;
+  if atual is not null and not p_reduzir
+     and escala_ceo.pontuacao(dados_atuais) >= 10
+     and escala_ceo.pontuacao(p_data) * 2 < escala_ceo.pontuacao(dados_atuais) then
+    raise exception 'reducao: a gravacao apagaria mais da metade da escala';
+  end if;
+  insert into escala_ceo.escalas (codigo, data, updated_at) values (chave, p_data, now())
+  on conflict (codigo) do update set data = excluded.data, updated_at = now()
+  returning updated_at into ts;
+  return ts;
+end;
+$$;
+revoke all on function escala_ceo.grava_escala(jsonb, timestamptz, boolean) from public, anon, authenticated;
+
+create or replace function public.minha_escala_put(p_data jsonb, p_expected timestamptz default null)
+returns timestamptz
+language sql security definer set search_path = escala_ceo, public as $$
+  select escala_ceo.grava_escala(p_data, p_expected, false);
+$$;
+create or replace function public.minha_escala_put_reduzir(p_data jsonb, p_expected timestamptz default null)
+returns timestamptz
+language sql security definer set search_path = escala_ceo, public as $$
+  select escala_ceo.grava_escala(p_data, p_expected, true);
+$$;
+revoke all on function public.minha_escala_put(jsonb, timestamptz) from public, anon;
+revoke all on function public.minha_escala_put_reduzir(jsonb, timestamptz) from public, anon;
+grant execute on function public.minha_escala_put(jsonb, timestamptz) to authenticated;
+grant execute on function public.minha_escala_put_reduzir(jsonb, timestamptz) to authenticated;

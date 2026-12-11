@@ -184,8 +184,8 @@ function Notices() {
       {sync.state === 'conflict' && (
         <div className="backup-bar bad" role="alert">
           <span>
-            A nuvem tem uma versão mais nova desta escala (gravada em outro aparelho) e este aparelho tem mudanças que ainda não foram enviadas.
-            Escolha qual vale; a outra fica guardada como cópia de segurança em Ajustes.
+            A nuvem e este aparelho têm versões diferentes da escala. Na nuvem: {sync.cloud}. Neste aparelho: {sync.mine}.
+            Escolha qual vale; a outra fica guardada como cópia de segurança em Ajustes. Na dúvida, use a da nuvem.
           </span>
           <span className="spacer" />
           <button className="btn sm primary" onClick={() => void resolve('cloud')}>Usar a da nuvem</button>

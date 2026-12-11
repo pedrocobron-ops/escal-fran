@@ -227,6 +227,8 @@ export const useStore = create<StoreState>((set, get) => {
     },
 
     replace(data) {
+      // Troca pedida pela pessoa (importar backup, voltar à escala inicial): pode reduzir a escala.
+      (get().adapter as { allowShrink?: () => void } | null)?.allowShrink?.();
       const next = structuredClone(data);
       next.protese = safeProtese(next);
       if (!next.historySince) next.historySince = todayIso();

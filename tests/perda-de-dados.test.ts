@@ -54,7 +54,7 @@ describe('perda de dados de 27/10', () => {
     expect(copies.some((raw) => raw.includes('Férias') && raw.includes('2026-10-20'))).toBe(true);
   });
 
-  it('nuvem fora do ar na abertura: a primeira mudança não grava por cima da escala da conta; vira pergunta', async () => {
+  it('nuvem fora do ar na abertura: a primeira mudança não grava por cima da escala da conta; vale a da nuvem', async () => {
     const c = cloud({ failGets: 1 });
     const daConta = seed();
     daConta.absences.push(absence({ asbId: ID.laura, from: '2026-10-20', to: '2026-10-24', reason: 'Férias' }));
@@ -68,7 +68,9 @@ describe('perda de dados de 27/10', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(c.puts).toEqual([]);
     expect(JSON.stringify(c.row?.data)).toContain('Férias');
-    expect(statuses.some((s) => s.state === 'conflict')).toBe(true);
+    // a deste aparelho (vazia) não é oferecida: a da nuvem vale e a daqui vira cópia
+    expect(statuses.some((s) => s.state === 'conflict')).toBe(false);
+    expect(JSON.parse(local.raw ?? '{}').absences.length).toBe(1);
   });
 
   it('nuvem fora do ar não derruba o login (só sessão vencida pede para entrar de novo)', async () => {
@@ -82,5 +84,61 @@ describe('perda de dados de 27/10', () => {
     const st2: SyncStatus[] = [];
     await new SyncedAdapter(new MemoryAdapter(), r2, mem(), (s) => st2.push(s), () => true).load();
     expect(st2.some((s) => s.state === 'sem-login')).toBe(true);
+  });
+});
+
+// 11/12/2026: o computador tinha uma escala vazia marcada como "mudança não enviada"; a barra
+// perguntou qual versão valia e a pessoa escolheu a do aparelho. Agora a de menos conteúdo
+// nunca é oferecida: vale a da nuvem, e a do aparelho vira cópia.
+describe('perda de dados de 11/12', () => {
+  function cheia() {
+    const d = seed();
+    d.absences.push(absence({ asbId: ID.laura, from: '2026-12-01', to: '2026-12-20', reason: 'Férias' }));
+    d.weekOverrides = Array.from({ length: 30 }, (_, i) => ({ id: `w${i}`, week: '2026-12-07', asbId: ID.andrea, hour: 7 + (i % 6), kind: 'apoio' as const }));
+    return d;
+  }
+
+  it('aparelho com escala vazia e "mudança pendente" não substitui a nuvem nem pergunta', async () => {
+    const c = cloud();
+    c.row = { data: cheia(), updated_at: '2026-12-09T13:09:58Z' };
+    const ls = mem();
+    ls.setItem('escala-ceo:sync-meta', JSON.stringify({ remoteAt: '2026-12-01T10:00:00Z', dirty: true }));
+    const local = new MemoryAdapter();
+    local.raw = JSON.stringify(seed());
+    const statuses: SyncStatus[] = [];
+    let kept = 0;
+    const a = new SyncedAdapter(local, new SupabaseRemote({ url: 'https://x.supabase.co', key: 'k' }, async () => 't', c.fetchFn), ls, (s) => statuses.push(s), () => true);
+    a.onCopyKept = () => kept++;
+    const r = await a.load();
+    expect(r.status).toBe('ok');
+    if (r.status !== 'ok') throw new Error();
+    expect(r.data.absences.length).toBe(1);
+    expect(r.data.weekOverrides?.length).toBe(30);
+    expect(statuses.some((s) => s.state === 'conflict')).toBe(false);
+    expect(c.puts).toEqual([]);
+    expect(kept).toBe(1);
+  });
+
+  it('quando pergunta (aparelho com mais conteúdo), mostra o que cada versão tem', async () => {
+    const c = cloud();
+    c.row = { data: seed(), updated_at: '2026-12-09T13:09:58Z' };
+    const ls = mem();
+    ls.setItem('escala-ceo:sync-meta', JSON.stringify({ remoteAt: '2026-12-01T10:00:00Z', dirty: true }));
+    const local = new MemoryAdapter();
+    local.raw = JSON.stringify(cheia());
+    const statuses: SyncStatus[] = [];
+    const a = new SyncedAdapter(local, new SupabaseRemote({ url: 'https://x.supabase.co', key: 'k' }, async () => 't', c.fetchFn), ls, (s) => statuses.push(s), () => true);
+    await a.load();
+    const conflict = statuses.find((s) => s.state === 'conflict');
+    expect(conflict).toBeDefined();
+    if (conflict?.state !== 'conflict') throw new Error();
+    expect(conflict.cloud).toBe('escala inicial, sem nada cadastrado');
+    expect(conflict.mine).toContain('1 ausências');
+  });
+
+  it('a pontuação conta o trabalho e a escala inicial vale zero', async () => {
+    const { contentScore } = await import('../src/store/sync');
+    expect(contentScore(seed())).toBe(0);
+    expect(contentScore(cheia())).toBe(31);
   });
 });

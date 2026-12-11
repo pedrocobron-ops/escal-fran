@@ -31,7 +31,7 @@ export type SyncStatus =
   /** A sessão venceu: a pessoa precisa entrar de novo. */
   | { state: 'sem-login' }
   /** A nuvem tem uma versão mais nova e este aparelho tem mudanças não enviadas: a pessoa decide. */
-  | { state: 'conflict'; remoteAt: string };
+  | { state: 'conflict'; remoteAt: string; mine: string; cloud: string };
 
 /**
  * Projeto Supabase do app: o de src/config/cloud.ts, ou o das variáveis de build
@@ -151,7 +151,7 @@ export class SupabaseRemote {
       } catch {
         // sem detalhe
       }
-      if (/conflito/i.test(detail)) throw new SyncError('A nuvem tem uma versão mais nova.', false, true);
+      if (/conflito|reducao/i.test(detail)) throw new SyncError('A nuvem tem uma versão mais nova.', false, true);
       if (res.status === 401) {
         // Token vencido no meio do caminho: renova uma vez e repete.
         if (retry) {
@@ -194,12 +194,16 @@ export class SupabaseRemote {
    * Grava e devolve o updated_at novo. Com `expected`, só grava se a nuvem ainda estiver
    * naquela versão (senão a função do banco devolve "conflito").
    */
-  async put(data: AppData, opts: { keepalive?: boolean; timeoutMs?: number; expected?: string | null } = {}): Promise<string> {
+  async put(data: AppData, opts: { keepalive?: boolean; timeoutMs?: number; expected?: string | null; allowShrink?: boolean } = {}): Promise<string> {
     // keepalive (ao fechar a página) só vale para corpos pequenos (limite do navegador, 64 KB);
     // acima disso o envio normal é tentado, e, se não der tempo, a cópia local fica marcada
     // como pendente e sobe na próxima abertura.
     const keepalive = opts.keepalive && JSON.stringify(data).length < 60000;
-    const v = await this.rpc<string>('minha_escala_put', { p_data: data, p_expected: opts.expected ?? null }, { timeoutMs: opts.timeoutMs ?? 15000, keepalive });
+    // A nuvem recusa gravar uma versão com menos da metade do conteúdo da que está lá
+    // ("reducao"), a não ser pela função própria, usada só em ações explícitas da pessoa
+    // (voltar à escala inicial, importar backup).
+    const fn = opts.allowShrink ? 'minha_escala_put_reduzir' : 'minha_escala_put';
+    const v = await this.rpc<string>(fn, { p_data: data, p_expected: opts.expected ?? null }, { timeoutMs: opts.timeoutMs ?? 15000, keepalive });
     if (typeof v !== 'string') throw new SyncError('A nuvem não confirmou a gravação.');
     return v;
   }
@@ -227,6 +231,26 @@ function clock(): string {
 
 const PUSH_DELAY_MS = 1500;
 
+/**
+ * Quanto trabalho a escala tem: ausências, folgas, trocas, horas extras, ajustes da semana
+ * e do dia, dias fechados, responsáveis fixos e histórico. A escala inicial vale 0.
+ * Mesma conta de escala_ceo.pontuacao() no banco (docs/supabase.sql).
+ */
+export function contentScore(d: AppData): number {
+  const n = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+  return (
+    n(d.absences) + n(d.dentistAbsences) + n(d.shiftChanges) + n(d.extraShifts) + n(d.weekOverrides) +
+    n(d.dayOverrides) + n(d.closedDates) + n(d.history) + (d.tasks ?? []).reduce((s, t) => s + n(t.holdersByPeriod), 0)
+  );
+}
+
+/** Resumo curto de uma versão, para a pessoa saber o que está escolhendo. */
+export function contentSummary(d: AppData): string {
+  const n = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+  if (contentScore(d) === 0) return 'escala inicial, sem nada cadastrado';
+  return `${n(d.absences)} ausências, ${n(d.dentistAbsences)} folgas de dentista, ${n(d.shiftChanges)} trocas, ${n(d.extraShifts)} horas extras, ${n(d.weekOverrides) + n(d.dayOverrides)} ajustes no quadro`;
+}
+
 /** As duas escalas têm o mesmo conteúdo? (ignora a ordem das chaves do JSON) */
 function sameContent(a: AppData, b: AppData): boolean {
   const norm = (v: unknown): unknown => (Array.isArray(v) ? v.map(norm) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])])) : v);
@@ -252,6 +276,15 @@ export class SyncedAdapter implements StorageAdapter {
   private remoteChecked = false;
   /** Avisado quando a versão deste aparelho foi guardada como cópia antes de usar a da nuvem. */
   onCopyKept?: () => void;
+  /** Quem mostra a escala na tela (a store), para receber a versão da nuvem quando ela vence. */
+  private listener: ((data: AppData) => void) | null = null;
+  /** A próxima gravação pode reduzir a escala (ação explícita: voltar à escala inicial, importar). */
+  private shrinkAllowed = false;
+
+  /** A próxima gravação é uma troca pedida pela pessoa e pode apagar conteúdo. */
+  allowShrink(): void {
+    this.shrinkAllowed = true;
+  }
   /** Versão da nuvem que bateu de frente com uma mudança daqui (esperando a decisão da pessoa). */
   private conflict: { raw: string; updatedAt: string } | null = null;
 
@@ -279,12 +312,42 @@ export class SyncedAdapter implements StorageAdapter {
     }
   }
 
-  private enterConflict(remote: { raw: string; updatedAt: string }, pending: AppData) {
-    this.conflict = remote;
-    this.pending = pending;
+  /**
+   * A nuvem e este aparelho têm versões diferentes. Se a deste aparelho tem menos conteúdo,
+   * vale a da nuvem, sem perguntar: a deste aparelho fica guardada como cópia. Perguntar aqui
+   * foi o que apagou a escala em 11/12/2026 (a pessoa escolheu a versão vazia do aparelho).
+   * Só pergunta quando este aparelho tem pelo menos tanto quanto a nuvem, e mostra o que
+   * cada versão tem. Devolve a escala que passou a valer, quando resolveu sozinho.
+   */
+  private async enterConflict(remote: { raw: string; updatedAt: string }, pending: AppData): Promise<AppData | null> {
     if (this.pushTimer) clearTimeout(this.pushTimer);
     this.pushTimer = null;
-    this.onStatus({ state: 'conflict', remoteAt: remote.updatedAt });
+    let cloud: AppData;
+    try {
+      cloud = migrate(parseBackup(remote.raw));
+    } catch {
+      // nuvem ilegível: não grava por cima; segue com a deste aparelho sem enviar
+      this.pending = pending;
+      this.onStatus({ state: 'error', error: 'A escala na nuvem está com problema. Nada foi enviado.' });
+      return null;
+    }
+    if (contentScore(pending) < contentScore(cloud)) {
+      await this.keepCopySafe(JSON.stringify(pending));
+      this.onCopyKept?.();
+      this.pending = null;
+      this.conflict = null;
+      await this.local.save(cloud);
+      this.setMeta({ remoteAt: remote.updatedAt, dirty: false });
+      this.lastSeenRemoteAt = remote.updatedAt;
+      this.remoteChecked = true;
+      this.onStatus({ state: 'ok', at: clock() });
+      this.listener?.(cloud);
+      return cloud;
+    }
+    this.conflict = remote;
+    this.pending = pending;
+    this.onStatus({ state: 'conflict', remoteAt: remote.updatedAt, mine: contentSummary(pending), cloud: contentSummary(cloud) });
+    return null;
   }
 
   /**
@@ -311,7 +374,7 @@ export class SyncedAdapter implements StorageAdapter {
       } catch (e) {
         if (e instanceof SyncError && e.conflict) {
           const fresh = await this.remote.get().catch(() => null);
-          if (fresh) this.enterConflict(fresh, mine);
+          if (fresh) await this.enterConflict(fresh, mine);
           else this.fail(e);
         } else {
           this.pending = mine;
@@ -366,9 +429,9 @@ export class SyncedAdapter implements StorageAdapter {
     }
     if (localResult.status === 'ok' && this.meta.dirty) {
       if (remote.updatedAt !== this.meta.remoteAt) {
-        // Mudança daqui não enviada e a nuvem mudou por outro aparelho: a pessoa decide.
-        this.enterConflict(remote, localResult.data);
-        return localResult;
+        // Mudança daqui não enviada e a nuvem mudou por outro aparelho.
+        const won = await this.enterConflict(remote, localResult.data);
+        return won ? { status: 'ok', data: won } : localResult;
       }
       this.schedulePush(localResult.data, 0);
       this.onStatus({ state: 'ok', at: clock() });
@@ -444,7 +507,7 @@ export class SyncedAdapter implements StorageAdapter {
         this.remoteChecked = true;
         if (fresh && fresh.updatedAt !== this.meta.remoteAt) {
           this.pushing = false;
-          this.enterConflict(fresh, this.pending ?? data);
+          await this.enterConflict(fresh, this.pending ?? data);
           return;
         }
       } catch (e) {
@@ -455,7 +518,9 @@ export class SyncedAdapter implements StorageAdapter {
       }
     }
     try {
-      const at = await this.remote.put(data, { keepalive, timeoutMs: keepalive ? 4000 : 15000, expected: this.meta.remoteAt });
+      const allowShrink = this.shrinkAllowed;
+      const at = await this.remote.put(data, { keepalive, timeoutMs: keepalive ? 4000 : 15000, expected: this.meta.remoteAt, allowShrink });
+      if (allowShrink) this.shrinkAllowed = false;
       this.setMeta({ remoteAt: at, dirty: this.pending !== null });
       this.lastSeenRemoteAt = at;
       this.onStatus({ state: 'ok', at: clock() });
@@ -464,7 +529,7 @@ export class SyncedAdapter implements StorageAdapter {
         // Alguém gravou na nuvem depois da última versão que este aparelho viu.
         const latest = this.pending ?? data;
         const fresh = await this.remote.get().catch(() => null);
-        if (fresh) this.enterConflict(fresh, latest);
+        if (fresh) await this.enterConflict(fresh, latest);
         else {
           this.pending = latest;
           this.fail(e);
@@ -543,6 +608,7 @@ export class SyncedAdapter implements StorageAdapter {
   }
 
   subscribe(onChange: (data: AppData) => void): () => void {
+    this.listener = onChange;
     const stopLocal = this.local.subscribe?.(onChange) ?? (() => undefined);
     const tick = () => {
       if (this.visible()) void this.check(onChange);
