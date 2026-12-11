@@ -53,7 +53,7 @@ Como funciona:
 Para ativar (uma vez), no painel do Supabase, projeto "clientes-basicos", Edge Functions, Secrets:
 
 - `ANTHROPIC_API_KEY`: chave criada em console.anthropic.com (API Keys), com crédito na conta.
-- `CLEO_MODEL` (opcional): modelo; padrão `claude-opus-5-5`.
+- `CLEO_MODEL` (opcional): modelo; padrão `claude-sonnet-5-5`.
 - `CLEO_EFFORT` (opcional): esforço de raciocínio (`low`, `medium`, `high`); padrão `medium`.
 - `CLEO_LIMITE_DIA` (opcional): chamadas por dia por conta; padrão 300.
 

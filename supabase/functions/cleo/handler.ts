@@ -17,8 +17,8 @@ export interface Env {
   CLEO_LIMITE_DIA?: string;
 }
 
-/** Modelo padrão: Claude Opus 5.5 (pedidos longos e montar escala pedem um modelo forte). */
-export const DEFAULT_MODEL = 'claude-opus-5-5';
+/** Modelo padrão: Claude Sonnet 5.5 (forte para pedidos longos e montar escala, pela metade do preço do Opus). */
+export const DEFAULT_MODEL = 'claude-sonnet-5-5';
 /** Uma resposta pode trazer muitas mudanças de uma vez. */
 const MAX_TOKENS = 12000;
 const MAX_MESSAGES = 400;
