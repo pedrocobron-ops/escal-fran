@@ -244,7 +244,7 @@ function Drawer({ onClose }: { onClose: () => void }) {
           <div className="cleo-body" ref={listRef}>
             {items.map((it) => (
               <div key={it.id} className={`cleo-msg ${it.kind}`}>
-                {it.text}
+                {it.kind === 'cleo' ? <RichText text={it.text} /> : it.text}
               </div>
             ))}
             {loadingHistory && <div className="cleo-msg hint">Buscando a conversa anterior...</div>}
@@ -298,4 +298,26 @@ function labelFor(tool: string): string {
     sugerir_cobertura: 'quem pode cobrir',
   };
   return labels[tool] ?? tool.replace(/_/g, ' ');
+}
+
+/**
+ * Mostra as respostas da Cléo com negrito (**texto**) e listas ("- item", "1. item"), sem
+ * interpretar HTML: só texto e elementos criados aqui.
+ */
+function RichText({ text }: { text: string }) {
+  const bold = (line: string) =>
+    line.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
+      part.startsWith('**') && part.endsWith('**') && part.length > 4 ? <strong key={i}>{part.slice(2, -2)}</strong> : <span key={i}>{part}</span>,
+    );
+  const lines = text.split('\n');
+  return (
+    <>
+      {lines.map((line, i) => {
+        const item = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)$/);
+        if (item) return <div key={i} className="cleo-li">{bold(item[1])}</div>;
+        if (!line.trim()) return <div key={i} className="cleo-gap" />;
+        return <div key={i}>{bold(line)}</div>;
+      })}
+    </>
+  );
 }

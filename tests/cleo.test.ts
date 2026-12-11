@@ -5,7 +5,7 @@ import type { AppData } from '../src/domain';
 import { effectiveDay } from '../src/domain';
 import { findAsb, findDentist, findRoom, parseHour, parseHours, resolveDate } from '../src/ai/resolve';
 import { TOOLS, describeDay, runTool, type ToolContext } from '../src/ai/tools';
-import { runTurn, trimHistory } from '../src/ai/agent';
+import { repairHistory, runTurn, trimHistory } from '../src/ai/agent';
 import { systemPrompt } from '../src/ai/context';
 import { CleoError, callCleo, type ChatMessage, type CleoResponse } from '../src/ai/client';
 import { DEFAULT_MODEL, allowedKeys, handle, isProjectAnonJwt } from '../supabase/functions/cleo/handler';
@@ -247,7 +247,7 @@ describe('Cléo: laço da conversa', () => {
     const ctx = ctxFor();
     const send = vi.fn(async (): Promise<CleoResponse> => ({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'x', name: 'consultar_equipe', input: {} }] }));
     const r = await runTurn([], 'oi', ctx, send);
-    expect(send).toHaveBeenCalledTimes(8);
+    expect(send).toHaveBeenCalledTimes(30);
     expect(r.text).toContain('parei por aqui');
     const trimmed = trimHistory(r.messages, 5);
     expect(trimmed[0].role).toBe('user');
@@ -384,5 +384,63 @@ describe('Cléo: cliente e função da nuvem', () => {
     expect(res.status).toBe(503);
     const over = cloud({ upstream: new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 529 }) });
     expect((await handle(post(good), env, over.fetchFn)).status).toBe(502);
+  });
+});
+
+// 07/12/2026: uma resposta cortada por tamanho deixou pedidos de ferramenta sem resposta no
+// histórico, e toda mensagem seguinte dava erro.
+describe('Cléo: pedidos longos', () => {
+  it('resposta cortada com ferramentas: executa todas, avisa e segue; o histórico fica íntegro', async () => {
+    const ctx = ctxFor();
+    let n = 0;
+    const send = vi.fn(async (messages: ChatMessage[]): Promise<CleoResponse> => {
+      n++;
+      if (n === 1) {
+        return { stop_reason: 'max_tokens', content: [
+          { type: 'text', text: 'Vou montar.' },
+          { type: 'tool_use', id: 'a', name: 'cadastrar_ausencia', input: { asb: 'Laura', de: '2026-12-21', ate: '2026-12-25' } },
+          { type: 'tool_use', id: 'b', name: 'cadastrar_ausencia', input: { asb: 'Ana', de: '2026-12-24', ate: '2026-12-25' } },
+        ] };
+      }
+      const last = messages[messages.length - 1];
+      expect(Array.isArray(last.content) && last.content.filter((b) => b.type === 'tool_result').length).toBe(2);
+      return { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Pronto: Laura e Ana de folga.' }] };
+    });
+    const r = await runTurn([], 'folgas de Natal', ctx, send);
+    expect(r.text).toBe('Pronto: Laura e Ana de folga.');
+    expect(ctx.data().absences.length).toBe(2);
+  });
+
+  it('conversa salva com pedido sem resposta é consertada e não trava', () => {
+    const broken: ChatMessage[] = [
+      { role: 'user', content: 'monte a semana' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Vou montar' }, { type: 'tool_use', id: 'x1', name: 'consultar_equipe', input: {} }, { type: 'tool_use', id: 'x2', name: 'consultar_equipe', input: {} }] },
+      { role: 'user', content: 'certo' },
+    ];
+    const fixed = repairHistory(broken);
+    expect(fixed.length).toBe(4);
+    const filler = fixed[2];
+    expect(filler.role).toBe('user');
+    expect(Array.isArray(filler.content) && filler.content.map((b) => (b as { tool_use_id?: string }).tool_use_id)).toEqual(['x1', 'x2']);
+    // histórico já íntegro não muda
+    expect(repairHistory(fixed)).toEqual(fixed);
+  });
+
+  it('colocar_varios_no_quadro aplica todas as mudanças e relata as que falharam', () => {
+    const ctx = ctxFor();
+    const r = runTool('colocar_varios_no_quadro', { mudancas: [
+      { asb: 'Andrea', data: '2026-10-13', horas: [7], destino: 'sala', sala: '2' },
+      { asb: 'Laura', data: '2026-10-13', horas: [8], destino: 'cme' },
+      { asb: 'Andrea', data: '2026-10-13', horas: [15], destino: 'cme' },
+      { asb: 'Andrea', data: '2026-10-13', horas: [9], tirar: true },
+    ] }, ctx);
+    expect(r.changed).toBe(true);
+    expect(r.text).toContain('3 de 4 mudanças feitas');
+    expect(r.text).toContain('não trabalha às 15h');
+    const day = effectiveDay(ctx.data(), '2026-10-14');
+    const at = (asb: string, h: number) => day.slots.filter((s) => s.hour === h && s.who.type === 'asb' && s.who.asbId === asb).map((s) => `${s.kind}:${s.roomId ?? ''}`);
+    expect(at(ID.andrea, 7)).toEqual(['sala:s2']);
+    expect(at(ID.laura, 8)).toEqual(['cme:']);
+    expect(at(ID.andrea, 9)).toEqual([]);
   });
 });

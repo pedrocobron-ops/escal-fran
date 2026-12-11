@@ -390,3 +390,7 @@ a { color: var(--accent); }
   .login-card { padding: 22px 18px 18px; }
 }
 .btn.link { background: none; border: 0; color: var(--accent); padding: 6px 0; text-decoration: underline; cursor: pointer; }
+
+.cleo-msg .cleo-li { padding-left: 14px; position: relative; }
+.cleo-msg .cleo-li::before { content: '•'; position: absolute; left: 3px; }
+.cleo-msg .cleo-gap { height: 6px; }

@@ -9,16 +9,26 @@ export interface Env {
   /** Chaves "publishable" novas, em JSON (o painel do Supabase define). */
   SUPABASE_PUBLISHABLE_KEYS?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
-  /** Modelo da Anthropic. Padrão: Haiku 4.5 (rápido e barato). */
+  /** Modelo da Anthropic. Padrão: DEFAULT_MODEL. */
   CLEO_MODEL?: string;
+  /** Esforço de raciocínio (low, medium, high). Padrão: medium. */
+  CLEO_EFFORT?: string;
   /** Limite de chamadas por código por dia. Padrão: 300. */
   CLEO_LIMITE_DIA?: string;
 }
 
-export const DEFAULT_MODEL = 'claude-haiku-4-5-20251001';
-const MAX_TOKENS = 1024;
-const MAX_MESSAGES = 60;
-const MAX_BODY = 400_000;
+/** Modelo padrão: Claude Opus 5.5 (pedidos longos e montar escala pedem um modelo forte). */
+export const DEFAULT_MODEL = 'claude-opus-5-5';
+/** Uma resposta pode trazer muitas mudanças de uma vez. */
+const MAX_TOKENS = 12000;
+const MAX_MESSAGES = 400;
+const MAX_BODY = 3_000_000;
+/**
+ * Raciocínio guardado no histórico: quando o app encurta uma conversa longa, os blocos de
+ * raciocínio que não batem mais são descartados em vez de a chamada dar erro.
+ * Recusa por segurança: o próprio serviço tenta de novo num modelo alternativo.
+ */
+const BETAS = ['thinking-binding-controls-2026-08-01', 'server-side-fallback-2026-07-01'];
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -147,23 +157,40 @@ export async function handle(req: Request, env: Env, fetchFn: typeof fetch = fet
   }
   if (!auth.ok) return auth.motivo === 'limite' ? json(429, { erro: 'limite do dia' }) : json(401, { erro: 'sem login' });
 
-  const upstream = await fetchFn('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': env.ANTHROPIC_API_KEY,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: env.CLEO_MODEL || DEFAULT_MODEL,
-      max_tokens: MAX_TOKENS,
-      // O prompt de sistema repete em toda rodada: cache para pagar menos.
-      system: [{ type: 'text', text: body.system, cache_control: { type: 'ephemeral' } }],
-      tools: Array.isArray(body.tools) ? body.tools : [],
-      messages: body.messages,
-    }),
-  });
-  const text = await upstream.text();
+  const base = {
+    model: env.CLEO_MODEL || DEFAULT_MODEL,
+    max_tokens: MAX_TOKENS,
+    // O prompt de sistema e as ferramentas repetem em toda rodada: cache para pagar menos.
+    system: [{ type: 'text', text: body.system, cache_control: { type: 'ephemeral' } }],
+    tools: Array.isArray(body.tools) ? body.tools : [],
+    messages: body.messages,
+    // Cache também da conversa (cada etapa de um pedido longo reenvia o histórico).
+    cache_control: { type: 'ephemeral' },
+    output_config: { effort: env.CLEO_EFFORT || 'medium' },
+  };
+  const extras = {
+    thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } },
+    fallbacks: 'default',
+  };
+  const call = (withExtras: boolean) =>
+    fetchFn('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': env.ANTHROPIC_API_KEY ?? '',
+        'anthropic-version': '2023-06-01',
+        ...(withExtras ? { 'anthropic-beta': BETAS.join(',') } : {}),
+      },
+      body: JSON.stringify(withExtras ? { ...base, ...extras } : base),
+    });
+  let upstream = await call(true);
+  let text = await upstream.text();
+  // Se o serviço não aceitar os recursos opcionais (beta), tenta uma vez sem eles.
+  if (upstream.status === 400 && /beta|block_binding|fallbacks|prefix_mismatch/i.test(text)) {
+    console.warn(`cleo: recursos opcionais recusados, tentando sem eles: ${text.slice(0, 300)}`);
+    upstream = await call(false);
+    text = await upstream.text();
+  }
   if (!upstream.ok) {
     let detail = '';
     try {

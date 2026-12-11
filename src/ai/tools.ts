@@ -67,6 +67,34 @@ export const TOOLS: ToolDef[] = [
       required: ['asb', 'data', 'horas', 'destino'],
     },
   },
+  {
+    name: 'colocar_varios_no_quadro',
+    description: 'Várias mudanças no quadro de uma vez: use para montar uma semana ou um dia inteiro. Cada item é como colocar_no_quadro (ou tirar_do_quadro, com "tirar": true). Os itens são aplicados na ordem; um item com erro não impede os outros, e o resultado diz o que deu certo e o que não deu.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        mudancas: {
+          type: 'array',
+          description: 'Lista de mudanças, aplicadas na ordem.',
+          items: {
+            type: 'object',
+            properties: {
+              asb: { type: 'string' },
+              data: DATE,
+              horas: { type: 'array', items: HOUR },
+              destino: { type: 'string', enum: ['sala', 'apoio', 'cme', 'almox', 'almoco'] },
+              sala: { type: 'string' },
+              escopo: { type: 'string', enum: ['semana', 'dia', 'base'] },
+              acrescentar: { type: 'boolean' },
+              tirar: { type: 'boolean', description: 'true = tira a ASB dessas horas (destino não é usado).' },
+            },
+            required: ['asb', 'data'],
+          },
+        },
+      },
+      required: ['mudancas'],
+    },
+  },
   { name: 'tirar_do_quadro', description: 'Tira uma ASB do quadro em certas horas (ou o dia todo, se "horas" faltar). Mesmos escopos de colocar_no_quadro.', input_schema: { type: 'object', properties: { asb: { type: 'string' }, data: DATE, horas: { type: 'array', items: HOUR }, escopo: { type: 'string', enum: ['semana', 'dia', 'base'] } }, required: ['asb', 'data'] } },
   { name: 'limpar_ajustes', description: 'Desfaz os ajustes feitos no quadro: "dia" volta a data ao que vale na semana; "semana" volta a semana inteira à escala base. Pede confirmação.', input_schema: { type: 'object', properties: { data: DATE, escopo: { type: 'string', enum: ['dia', 'semana'] }, confirmado: CONFIRM }, required: ['data', 'escopo'] } },
   { name: 'fixar_responsavel', description: 'Deixa uma ASB fixa numa tarefa durante um período (ex.: conferência de prótese o mês inteiro), acima do rodízio.', input_schema: { type: 'object', properties: { tarefa: { type: 'string' }, asb: { type: 'string' }, de: DATE, ate: DATE }, required: ['tarefa', 'asb', 'de', 'ate'] } },
@@ -459,6 +487,26 @@ export function runTool(name: string, input: Record<string, unknown>, ctx: ToolC
       const roomName = roomId ? data.rooms.find((r) => r.id === roomId)?.name : undefined;
       const scopeLabel = scope === 'base' ? 'na escala base' : scope === 'semana' ? `na semana inteira (${formatDate(monday)} a ${formatDate(addDays(monday, 4))})` : `só em ${formatDate(d)}`;
       return { changed: true, text: `Feito: ${asb.item.name}${roomName ? ` na ${roomName}` : ''} ${scopeLabel}: ${done.join(', ')}.${scope === 'base' ? '' : criticalAfter(ctx.data(), d)}` };
+    }
+    case 'colocar_varios_no_quadro': {
+      const items = Array.isArray(input.mudancas) ? (input.mudancas as Array<Record<string, unknown>>) : [];
+      if (items.length === 0) return fail('Mande a lista de mudanças em "mudancas".');
+      const ok: string[] = [];
+      const errs: string[] = [];
+      let changed = false;
+      items.forEach((it, i) => {
+        const r = runTool(it.tirar === true ? 'tirar_do_quadro' : 'colocar_no_quadro', it, ctx);
+        if (r.changed) changed = true;
+        const line = r.text.replace(/ Alertas críticos em [^]*$| Sem alerta crítico em [^]*$/, '');
+        (r.text.startsWith('ERRO') ? errs : ok).push(`${i + 1}. ${line}`);
+      });
+      const first = items.find((it) => typeof it.data === 'string')?.data;
+      const d = first ? dateArg(first, today) : null;
+      const tail = d && !isFail(d) ? criticalAfter(ctx.data(), d) : '';
+      return {
+        changed,
+        text: `${ok.length} de ${items.length} mudanças feitas.${errs.length > 0 ? ` Não deram certo: ${errs.join(' ')}` : ''}${ok.length > 0 ? ` Feitas: ${ok.join(' ')}` : ''}${tail}`,
+      };
     }
     case 'tirar_do_quadro': {
       const asb = findAsb(data, str(input.asb));

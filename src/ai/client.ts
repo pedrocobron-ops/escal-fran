@@ -4,6 +4,9 @@ import type { ToolDef } from './tools';
 
 export type ContentBlock =
   | { type: 'text'; text: string }
+  // Raciocínio do modelo: volta para a API exatamente como veio (não é mostrado).
+  | { type: 'thinking'; thinking: string; signature?: string }
+  | { type: 'redacted_thinking'; data: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean };
 
